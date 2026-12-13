@@ -161,8 +161,8 @@ async function initDataOperations(){
         sb.from('schema_versions').select('version_code,phase,applied_at').order('applied_at',{ascending:false}).limit(1),
         sb.from('backup_restore_manifest').select('id',{count:'exact',head:true}).eq('backup_required',true),
         sb.from('backup_restore_manifest').select('id',{count:'exact',head:true}).eq('schema_name','public').or('natural_key_hint.is.null,natural_key_hint.eq.'),
-        sb.from('restore_verification_snapshots').select('table_name',{count:'exact',head:true}).eq('snapshot_code','baseline-20260817-phase26l-final'),
-        sb.rpc('verify_restore_baseline',{p_snapshot_code:'baseline-20260817-phase26l-final'}),
+        sb.from('restore_verification_snapshots').select('table_name',{count:'exact',head:true}).eq('snapshot_code','baseline-20261213-current'),
+        sb.rpc('verify_restore_baseline',{p_snapshot_code:'baseline-20261213-current'}),
         sb.from('audit_log').select('id',{count:'exact',head:true}),
         sb.from('employee_import_batches').select('id',{count:'exact',head:true}),
         sb.from('employee_promotion_reviews').select('id,employee_id,decision_status,result_hr_history_id'),
@@ -178,12 +178,12 @@ async function initDataOperations(){
       checks.push(['DBスキーマ版',latest?.version_code||'取得不可',!versionRes.error&&!!latest]);
       checks.push(['バックアップ対象',`${manifestRes.count??0}テーブル`,!manifestRes.error&&(manifestRes.count??0)>0]);
       checks.push(['Natural Key未設定',naturalKeyRes.error?'取得エラー':`${naturalKeyRes.count??0}テーブル`,!naturalKeyRes.error&&(naturalKeyRes.count??0)===0]);
-      checks.push(['復元基準',`${baselineRes.count??0}テーブル`,!baselineRes.error&&(baselineRes.count??0)>0]);
+      checks.push(['復元基準',`2026/12/13：${baselineRes.count??0} / ${manifestRes.count??0}テーブル`,!baselineRes.error&&!manifestRes.error&&(manifestRes.count??0)>0&&baselineRes.count===manifestRes.count]);
       if(verifyRes.error) checks.push(['復元整合チェック','実行エラー',false]);
       else{
         const infraNames=new Set(['public.schema_versions','public.backup_restore_manifest','public.restore_verification_snapshots','schema_versions']);
-        const businessBad=(verifyRes.data||[]).filter(r=>['NG','DIFF'].includes(r.result)&&!infraNames.has(r.object_name));
-        const infraBad=(verifyRes.data||[]).filter(r=>['NG','DIFF'].includes(r.result)&&infraNames.has(r.object_name));
+        const businessBad=(verifyRes.data||[]).filter(r=>['NG','DIFF','CHECK'].includes(r.result)&&!infraNames.has(r.object_name));
+        const infraBad=(verifyRes.data||[]).filter(r=>['NG','DIFF','CHECK'].includes(r.result)&&infraNames.has(r.object_name));
         checks.push(['復元整合チェック',`業務差異 ${businessBad.length}件 / 基盤差異 ${infraBad.length}件`,businessBad.length===0&&infraBad.length===0]);
       }
       checks.push(['監査ログ',auditCountRes.error?'取得エラー':`${auditCountRes.count??0}件`,!auditCountRes.error]);
