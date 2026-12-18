@@ -387,17 +387,28 @@ window.EmployeeAssignmentHistory = (() => {
     if(!panel){panel=document.createElement('section');panel.id='employee-hr-schedules';actions.after(panel);}
     panel.replaceChildren();
     const heading=document.createElement('h3');heading.textContent='人事変更予約';panel.append(heading);
-    const note=document.createElement('p');note.textContent='自動反映は検証中です。予約登録だけでは現在の人事情報は変更されません。';panel.append(note);
+    const note=document.createElement('p');note.textContent='予約登録だけでは現在の人事情報は変更されません。退職予約は退職日以降に手動確定します。その他の予約は既存の運用に従います。';panel.append(note);
     const r=await APP.client().rpc('list_employee_hr_schedules_v1',{p_employee_id:currentEmployee.id});
     if(r.error){const p=document.createElement('p');p.textContent='予約一覧を取得できません：'+r.error.message;panel.append(p);return;}
-    const labels={pending:'反映待ち',processing:'処理中',applied:'反映済み',cancelled:'取消済み',conflict:'競合',failed:'エラー'};
+    const labels={retirement_pending:'退職確定待ち',pending:'反映待ち',processing:'処理中',applied:'反映済み',cancelled:'取消済み',conflict:'競合',failed:'エラー'};
     if(!r.data?.length){const p=document.createElement('p');p.textContent='予約なし';panel.append(p);}
     for(const item of r.data||[]){
       const row=document.createElement('div');row.style.marginBottom='12px';
       const line=document.createElement('p');line.textContent=item.effective_date+'　'+(labels[item.status]||item.status)+'　'+(item.memo||'');row.append(line);
-      const changes=document.createElement('p');changes.textContent=(Array.isArray(item.change_payload?.changes)?item.change_payload.changes:[]).map(x=>x.label+'：'+x.oldVal+' → '+x.newVal).join(' / ');row.append(changes);
+      const changes=document.createElement('p');changes.textContent=item.change_payload?.kind==='retirement'?'退職予約':(Array.isArray(item.change_payload?.changes)?item.change_payload.changes:[]).map(x=>x.label+'：'+x.oldVal+' → '+x.newVal).join(' / ');row.append(changes);
       if(item.error_message){const p=document.createElement('p');p.textContent=item.error_message;row.append(p);}
-      if(['pending','conflict','failed'].includes(item.status)){
+      if(item.status==='retirement_pending' && item.change_payload?.kind==='retirement' && !isRetired(currentEmployee)){
+        const apply=document.createElement('button');apply.type='button';apply.className='btn btn-danger btn-sm';apply.textContent='退職を確定';
+        apply.disabled=item.effective_date>todayJst();
+        apply.onclick=async()=>{
+          if(apply.disabled||!confirm('退職日：'+item.effective_date+'\n予約内容を確定し、社員を退職済みに変更しますか？'))return;
+          apply.disabled=true;
+          try{const a=await APP.client().rpc('apply_employee_retirement_schedule_v1',{p_schedule_id:item.id});if(a.error||a.data!==true)throw a.error||new Error('確定結果を確認できません');APP.toast('退職を確定しました');location.reload();}
+          catch(e){APP.toast(e.message||String(e),'error');apply.disabled=false;}
+        };
+        row.append(apply);
+      }
+      if(['pending','conflict','failed','retirement_pending'].includes(item.status)){
         const b=document.createElement('button');b.type='button';b.className='btn btn-secondary btn-sm';b.textContent='予約取消';
         b.onclick=async()=>{if(!confirm('この予約を取り消しますか？'))return;b.disabled=true;try{const c=await APP.client().rpc('cancel_employee_hr_schedule_v1',{p_schedule_id:item.id});if(c.error)throw c.error;await renderSchedules();}catch(e){APP.toast(e.message||String(e),'error');b.disabled=false;}};
         row.append(b);
@@ -458,7 +469,7 @@ window.EmployeeAssignmentHistory = (() => {
     document.getElementById('retirement-person-code').textContent=`社員コード ${currentEmployee.employee_code||'—'}`;
     const dateEl=document.getElementById('retirement-date');
     const today=todayJst();
-    dateEl.max=today;
+    dateEl.removeAttribute('max');
     if(currentEmployee.join_date) dateEl.min=currentEmployee.join_date;
     dateEl.value=today;
     document.getElementById('retirement-modal').classList.remove('hidden');
@@ -473,24 +484,25 @@ window.EmployeeAssignmentHistory = (() => {
     if(currentEmployee.join_date && date < currentEmployee.join_date){
       APP.toast('退職日を入社日より前には設定できません','warning');return;
     }
-    if(date > todayJst()){
-      APP.toast('未来日の退職処理は現在未対応です','warning');return;
-    }
-    const ok=confirm(`${currentEmployee.name||'対象社員'}さんを退職として登録します。\n\n退職日：${date}\n\n社員情報・資格・人事履歴は削除されません。\n\n登録しますか？`);
-    if(!ok) return;
+    const scheduled=date>todayJst();
+    const action=scheduled?'退職を予約':'退職として登録';
+    const message=scheduled?'予約登録のみ行い、退職日以降に一覧から確定します。現在の在籍状態は変わりません。':'社員情報・資格・人事履歴は削除されません。';
+    if(!confirm(`${currentEmployee.name||'対象社員'}さんを${action}します。\n退職日：${date}\n\n${message}\n\n登録しますか？`))return;
     const btn=document.getElementById('btn-submit-retirement');
+    if(btn.disabled)return;
     btn.disabled=true;btn.textContent='登録中…';
-    const sb=APP.client();
-    const r=await sb.rpc('retire_employee',{p_employee_id:currentEmployee.id,p_retirement_date:date});
-    if(r.error){
-      console.error('retire_employee failed',r.error);
-      APP.toast(`退職処理に失敗しました：${r.error.message}`,'error');
-      btn.disabled=false;btn.textContent='退職を登録';
-      return;
-    }
-    APP.toast('退職処理を登録しました');
-    closeRetirementModal();
-    setTimeout(()=>location.reload(),450);
+    try{
+      const sb=APP.client();
+      if(!sb)throw new Error('DBに接続できません');
+      const r=scheduled?await sb.rpc('schedule_employee_hr_change_v1',{p_employee_id:currentEmployee.id,p_effective_date:date,p_change_payload:{kind:'retirement'},p_change_reason:'退職予定',p_memo:'退職日以降に手動確定'}):
+        await sb.rpc('retire_employee',{p_employee_id:currentEmployee.id,p_retirement_date:date});
+      if(r.error||scheduled&&!r.data)throw r.error||new Error('予約結果を確認できません');
+      APP.toast(scheduled?'退職予約を登録しました（在籍状態は変更していません）':'退職処理を登録しました');
+      closeRetirementModal();
+      if(scheduled){await renderSchedules();}
+      else {location.reload();}
+    }catch(e){APP.toast(`退職処理に失敗しました：${e.message||String(e)}`,'error');}
+    finally{btn.disabled=false;btn.textContent='退職を登録';}
   }
 
   async function setupRetirementUI(employee){
