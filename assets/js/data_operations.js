@@ -137,6 +137,65 @@ async function loadDocumentIntegrityChecks(sb){
   }
 }
 
+// Unresolved HR schedules via existing owner-authorized, read-only RPC.
+const OPS_HR_PENDING_STATES=['retirement_pending','pending','processing','conflict','failed'];
+const OPS_HR_PAGE_SIZE=250;
+const OPS_HR_MAX_ROWS=2000;
+async function opsReadPendingHrSchedules(sb){
+  const rows=[],seen=new Set();
+  let total=null;
+  for(let offset=0;offset<OPS_HR_MAX_ROWS;offset+=OPS_HR_PAGE_SIZE){
+    const {data,error,count}=await sb.rpc('list_employee_hr_schedules_v1',{p_employee_id:null},{count:'exact'})
+      .select('id,employee_id,effective_date,status')
+      .in('status',OPS_HR_PENDING_STATES).order('id',{ascending:true})
+      .range(offset,offset+OPS_HR_PAGE_SIZE-1);
+    if(error||!Array.isArray(data)||!Number.isSafeInteger(count)||count<0||
+      count>OPS_HR_MAX_ROWS||(total!==null&&count!==total))throw new Error('schedule results incomplete');
+    total=count;
+    if(data.length!==Math.min(OPS_HR_PAGE_SIZE,total-offset))throw new Error('schedule page incomplete');
+    for(const row of data){
+      if(typeof row.id!=='string'||!row.id||seen.has(row.id)||typeof row.employee_id!=='string'||!row.employee_id||
+        !OPS_HR_PENDING_STATES.includes(row.status)||typeof row.effective_date!=='string'||
+        !(/^\d{4}-\d{2}-\d{2}$/).test(row.effective_date))throw new Error('invalid schedule row');
+      seen.add(row.id);rows.push(row);
+    }
+    if(rows.length===total)return rows;
+  }
+  throw new Error('schedule limit exceeded');
+}
+function opsClassifyHrSchedules(rows,employees,today){
+  const employeeById=new Map(employees.map(e=>[String(e.id),e]));
+  const statusLabels={retirement_pending:'退職確定待ち',pending:'反映待ち',processing:'処理中',conflict:'競合',failed:'エラー'};
+  const items=rows.map(r=>{
+    const e=employeeById.get(r.employee_id);
+    return {...r,employee_name:e?.name||'',employee_code:e?.employee_code||'',center:e?.center||'未確認',
+      status_label:statusLabels[r.status],employee_missing:!e};
+  }).sort((a,b)=>a.effective_date.localeCompare(b.effective_date)||a.id.localeCompare(b.id));
+  return [
+    {label:'退職予定・発効日前',rows:items.filter(r=>r.status==='retirement_pending'&&r.effective_date>today),informational:true},
+    {label:'退職予定・確定期限到来',rows:items.filter(r=>r.status==='retirement_pending'&&r.effective_date<=today)},
+    {label:'人事変更・発効日前',rows:items.filter(r=>r.status==='pending'&&r.effective_date>today),informational:true},
+    {label:'人事変更・未反映期限到来',rows:items.filter(r=>r.status==='pending'&&r.effective_date<=today)},
+    {label:'人事変更・処理中',rows:items.filter(r=>r.status==='processing')},
+    {label:'人事変更・競合または失敗',rows:items.filter(r=>['conflict','failed'].includes(r.status))},
+    {label:'人事変更予約・社員情報未確認',rows:items.filter(r=>r.employee_missing)}
+  ];
+}
+async function loadHrScheduleChecks(sb,employees){
+  try{
+    const rows=await opsReadPendingHrSchedules(sb);
+    const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+    const groups=opsClassifyHrSchedules(rows,employees,today);
+    const cols=[{label:'社員',type:'employee'},{label:'所属',value:'center'},{label:'発効日',value:'effective_date',type:'date'},{label:'予約状態',value:'status_label'},{label:'予約ID',value:'id'}];
+    return groups.map(g=>{
+      if(g.rows.length)setOpsIssue(g.label,g.rows,cols);
+      return [g.label,`${g.rows.length}件`,g.informational===true||g.rows.length===0];
+    });
+  }catch(e){
+    return [['人事変更予約監査','取得不可（権限・接続・件数上限を確認）',false]];
+  }
+}
+
 async function initDataOperations(){
   const btn=document.getElementById('btn-health-refresh');
   if(btn){btn.disabled=true;btn.textContent='確認中…';}
@@ -184,6 +243,7 @@ async function initDataOperations(){
     const sb=APP.client();
     if(sb&&user){
       checks.push(...await loadDocumentIntegrityChecks(sb));
+      checks.push(...await loadHrScheduleChecks(sb,source.mode==='supabase'?employees:[]));
       const [versionRes,manifestRes,naturalKeyRes,baselineRes,verifyRes,auditCountRes,importBatchRes,promoReviewsRes,officialPromoRes,
         assignmentRes,licenseLinkRes,licenseMasterRes,centerRes,positionRes,officialHrRes]=await Promise.all([
         sb.from('schema_versions').select('version_code,phase,applied_at').order('applied_at',{ascending:false}).limit(1),
@@ -395,6 +455,7 @@ async function initDataOperations(){
     }else{
       checks.push(['長期運用DB監査','ログイン後に確認',false]);
       checks.push(['文書整合監査','ログイン後に確認',false]);
+      checks.push(['人事変更予約監査','ログイン後に確認',false]);
     }
     document.getElementById('health-checks').innerHTML=`<div class="ops-check-list">${checks.map(([label,value,ok])=>{
       const key=opsIssueKey(label),issue=OPS_HEALTH_ISSUES.get(key);
