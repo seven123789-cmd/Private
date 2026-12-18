@@ -110,6 +110,33 @@ async function runAuditProbe(){
   finally{if(btn){btn.disabled=false;btn.textContent='監査テスト';}}
 }
 
+// Document integrity audit: only aggregate counts, no employee/file identifiers.
+async function loadDocumentIntegrityChecks(sb){
+  const fields=[
+    ['missing_storage','文書・Storage登録欠落'],
+    ['unlinked_active','文書・紐付け未設定'],
+    ['orphan_storage','Storage・文書登録欠落'],
+    ['orphan_document_links','文書リンク・文書参照切れ'],
+    ['size_metadata_mismatch','文書・サイズメタデータ不一致'],
+    ['invalid_hash_metadata','文書・SHA256登録不備'],
+    ['active_other_bucket','文書・対象外バケット']
+  ];
+  try{
+    const {data,error}=await sb.rpc('audit_document_integrity');
+    const keys=['active_documents','storage_objects','deleted_with_storage',...fields.map(([key])=>key)];
+    if(error||!data||keys.some(key=>!Number.isSafeInteger(data[key])||data[key]<0)){
+      return [['文書整合監査','取得不可（権限・接続・応答を確認）',false]];
+    }
+    return [
+      ['文書整合監査（メタデータのみ）',`有効文書 ${data.active_documents}件 / Storage登録 ${data.storage_objects}件`,true],
+      ...fields.map(([key,label])=>[label,`${data[key]}件`,data[key]===0]),
+      ['削除済み文書・Storage残存（参考）',`${data.deleted_with_storage}件（自動削除なし）`,true]
+    ];
+  }catch(e){
+    return [['文書整合監査','実行エラー',false]];
+  }
+}
+
 async function initDataOperations(){
   const btn=document.getElementById('btn-health-refresh');
   if(btn){btn.disabled=true;btn.textContent='確認中…';}
@@ -156,6 +183,7 @@ async function initDataOperations(){
 
     const sb=APP.client();
     if(sb&&user){
+      checks.push(...await loadDocumentIntegrityChecks(sb));
       const [versionRes,manifestRes,naturalKeyRes,baselineRes,verifyRes,auditCountRes,importBatchRes,promoReviewsRes,officialPromoRes,
         assignmentRes,licenseLinkRes,licenseMasterRes,centerRes,positionRes,officialHrRes]=await Promise.all([
         sb.from('schema_versions').select('version_code,phase,applied_at').order('applied_at',{ascending:false}).limit(1),
@@ -366,6 +394,7 @@ async function initDataOperations(){
       ]);
     }else{
       checks.push(['長期運用DB監査','ログイン後に確認',false]);
+      checks.push(['文書整合監査','ログイン後に確認',false]);
     }
     document.getElementById('health-checks').innerHTML=`<div class="ops-check-list">${checks.map(([label,value,ok])=>{
       const key=opsIssueKey(label),issue=OPS_HEALTH_ISSUES.get(key);
