@@ -196,6 +196,34 @@ async function loadHrScheduleChecks(sb,employees){
   }
 }
 
+// Exact server-side count: never infer history absence from a paginated client list.
+async function loadMissingAssignmentChecks(sb){
+  const label='在籍社員・現行所属履歴なし';
+  try{
+    const {data,error}=await sb.rpc('audit_missing_assignment_history');
+    const keys=['active_count','missing_count','no_history_count'];
+    if(error||!data||keys.some(k=>!Number.isSafeInteger(data[k])||data[k]<0)||
+       data.no_history_count>data.missing_count||data.missing_count>data.active_count||!Array.isArray(data.rows))
+      throw new Error('audit response invalid');
+    if(data.missing_count>2000)return [[label,`${data.missing_count}名（明細上限超過・要確認）`,false]];
+    if(data.rows.length!==data.missing_count||new Set(data.rows.map(r=>r?.employee_id)).size!==data.missing_count||
+      data.rows.some(r=>!r||typeof r.employee_id!=='string'||!r.employee_id||!Number.isSafeInteger(r.history_count)||
+        r.history_count<0||['center_linked','position_linked','division_linked','grade_linked'].some(k=>typeof r[k]!=='boolean'))||
+      data.rows.filter(r=>r.history_count===0).length!==data.no_history_count)throw new Error('audit detail incomplete');
+    const rows=data.rows.map(r=>({...r,
+      history_state:r.history_count===0?'履歴未登録':'終了済み履歴のみ',
+      link_state:[['所属',r.center_linked],['役職',r.position_linked],['部門',r.division_linked],['等級',r.grade_linked]]
+        .filter(([,ok])=>!ok).map(([k])=>k).join('・')||'なし'}));
+    const columns=[{label:'社員',type:'employee'},{label:'現在の所属名',value:'center'},
+      {label:'現在の役職名',value:'position'},{label:'入社日',value:'join_date',type:'date'},
+      {label:'履歴状態',value:'history_state'},{label:'マスタID未設定',value:'link_state'}];
+    if(rows.length)setOpsIssue(label,rows,columns);
+    return [[label,`${data.missing_count}名 / 在籍 ${data.active_count}名（履歴未登録 ${data.no_history_count}名）`,data.missing_count===0]];
+  }catch(e){
+    return [[label,'取得不可（権限・接続・応答を確認）',false]];
+  }
+}
+
 async function initDataOperations(){
   const btn=document.getElementById('btn-health-refresh');
   if(btn){btn.disabled=true;btn.textContent='確認中…';}
@@ -244,6 +272,7 @@ async function initDataOperations(){
     if(sb&&user){
       checks.push(...await loadDocumentIntegrityChecks(sb));
       checks.push(...await loadHrScheduleChecks(sb,source.mode==='supabase'?employees:[]));
+      checks.push(...await loadMissingAssignmentChecks(sb));
       const [versionRes,manifestRes,naturalKeyRes,baselineRes,verifyRes,auditCountRes,importBatchRes,promoReviewsRes,officialPromoRes,
         assignmentRes,licenseLinkRes,licenseMasterRes,centerRes,positionRes,officialHrRes]=await Promise.all([
         sb.from('schema_versions').select('version_code,phase,applied_at').order('applied_at',{ascending:false}).limit(1),
@@ -456,6 +485,7 @@ async function initDataOperations(){
       checks.push(['長期運用DB監査','ログイン後に確認',false]);
       checks.push(['文書整合監査','ログイン後に確認',false]);
       checks.push(['人事変更予約監査','ログイン後に確認',false]);
+      checks.push(['在籍社員・現行所属履歴なし','ログイン後に確認',false]);
     }
     document.getElementById('health-checks').innerHTML=`<div class="ops-check-list">${checks.map(([label,value,ok])=>{
       const key=opsIssueKey(label),issue=OPS_HEALTH_ISSUES.get(key);
