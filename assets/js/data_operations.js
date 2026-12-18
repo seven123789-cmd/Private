@@ -415,3 +415,112 @@ window.exportAuditCSV=exportAuditCSV;
 window.runAuditProbe=runAuditProbe;
 window.showOpsIssue=showOpsIssue;
 window.exportOpsIssueCSV=exportOpsIssueCSV;
+
+
+/* Explicit read-only byte verification. Never export files, paths or hashes. */
+const OPS_DOC_VERIFY_LIMIT=500;
+const OPS_DOC_VERIFY_FILE_BYTES=20*1024*1024;
+const OPS_DOC_VERIFY_TOTAL_BYTES=100*1024*1024;
+async function opsReadActiveDocumentSnapshot(sb){
+  const {data:summary,error:summaryError}=await sb.rpc('audit_document_integrity');
+  if(summaryError||!summary||!Number.isSafeInteger(summary.active_documents)||summary.active_documents<0)
+    throw new Error('audit unavailable');
+  if(summary.active_documents>OPS_DOC_VERIFY_LIMIT)throw new Error('document limit');
+  const {data,error,count}=await sb.from('documents')
+    .select('id,storage_path,file_size_bytes,sha256,updated_at',{count:'exact'})
+    .eq('status','active').eq('storage_bucket','employee-documents')
+    .order('id',{ascending:true}).range(0,OPS_DOC_VERIFY_LIMIT-1);
+  if(error||!Array.isArray(data)||count!==summary.active_documents||data.length!==count||
+    new Set(data.map(d=>d.id)).size!==count||data.some(d=>typeof d.id!=='string'||!d.id))
+    throw new Error('snapshot incomplete');
+  return data;
+}
+async function opsVerifyDocumentBytes(sb,rows,progress=()=>{}){
+  const result={total:rows.length,verified:0,downloadFailed:0,sizeMismatch:0,hashMismatch:0,invalidMetadata:0,skipped:0};
+  let consumed=0;
+  for(let index=0;index<rows.length;index++){
+    const d=rows[index];
+    progress(index+1,rows.length);
+    const size=d.file_size_bytes;
+    if(!Number.isSafeInteger(size)||size<0||typeof d.storage_path!=='string'||!d.storage_path||
+       typeof d.sha256!=='string'||!(/^[0-9a-f]{64}$/i).test(d.sha256)){
+      result.invalidMetadata++;continue;
+    }
+    if(size>OPS_DOC_VERIFY_FILE_BYTES||consumed+size>OPS_DOC_VERIFY_TOTAL_BYTES){
+      result.skipped++;continue;
+    }
+    // A timeout and no-store request avoid indefinitely pending or cached downloads.
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),30000);
+    try{
+      const {data:blob,error}=await sb.storage.from('employee-documents')
+        .download(d.storage_path,{}, {signal:controller.signal,cache:'no-store'});
+      if(error||!blob||!Number.isSafeInteger(blob.size)){result.downloadFailed++;continue;}
+      consumed+=blob.size;
+      if(blob.size!==size){result.sizeMismatch++;continue;}
+      if(blob.size>OPS_DOC_VERIFY_FILE_BYTES||consumed>OPS_DOC_VERIFY_TOTAL_BYTES){
+        result.skipped++;continue;
+      }
+      const digest=await globalThis.crypto.subtle.digest('SHA-256',await blob.arrayBuffer());
+      const actual=Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
+      if(actual!==d.sha256.toLowerCase()){result.hashMismatch++;continue;}
+      result.verified++;
+    }catch(e){result.downloadFailed++;}
+    finally{clearTimeout(timer);}
+  }
+  return result;
+}
+function opsDocumentSnapshotsEqual(before,after){
+  return before.length===after.length&&before.every((d,i)=>{
+    const a=after[i];
+    return ['id','storage_path','file_size_bytes','sha256','updated_at'].every(k=>d[k]===a[k]);
+  });
+}
+async function runDocumentByteAudit(){
+  const button=document.getElementById('btn-document-byte-audit');
+  const output=document.getElementById('document-byte-audit-result');
+  if(!button||!output||button.disabled)return;
+  button.disabled=true;
+  output.textContent='確認中…';
+  try{
+    const sb=APP.client(), user=await Auth.currentUser();
+    if(!sb||!user||!globalThis.crypto?.subtle)throw new Error('not available');
+    const before=await opsReadActiveDocumentSnapshot(sb);
+    const result=await opsVerifyDocumentBytes(sb,before,(n,total)=>{
+      output.textContent=`ファイル実体確認中：${n}/${total}件`;
+    });
+    const after=await opsReadActiveDocumentSnapshot(sb);
+    const finalUser=await Auth.currentUser();
+    if(!finalUser||finalUser.id!==user.id||!opsDocumentSnapshotsEqual(before,after)){
+      output.textContent='監査未確定：実行中に認証状態または文書登録が変化しました。再実行してください。';return;
+    }
+    const ok=result.verified===result.total;
+    output.textContent=`${ok?'照合完了':'要確認'}：対象 ${result.total}件／一致 ${result.verified}件／取得失敗 ${result.downloadFailed}件／サイズ不一致 ${result.sizeMismatch}件／SHA-256不一致 ${result.hashMismatch}件／登録不備 ${result.invalidMetadata}件／上限による未検証 ${result.skipped}件（${opsFmtDateTime(new Date().toISOString())}）`;
+  }catch(e){
+    output.textContent='監査未実施：ログイン・権限・接続・HTTPS・文書件数上限を確認してください。';
+  }finally{button.disabled=false;}
+}
+function installDocumentByteAudit(){
+  const refresh=document.getElementById('btn-health-refresh');
+  if(!refresh||document.getElementById('btn-document-byte-audit'))return;
+  const health=document.getElementById('health-checks');
+  if(!health)return;
+  const box=document.createElement('div');
+  box.className='card';
+  const header=document.createElement('div');
+  header.className='card-header';
+  const title=document.createElement('div');title.className='card-title';title.textContent='文書ファイル実体監査';
+  const button=document.createElement('button');button.type='button';button.id='btn-document-byte-audit';
+  button.className='btn btn-secondary btn-sm';button.textContent='実体を照合';
+  const body=document.createElement('div');body.className='card-body';
+  const description=document.createElement('p');
+  description.textContent='有効文書のファイルを取得し、容量とSHA-256を照合します。ファイルの保存・更新・削除は行いません。対象500件、1件20MiB、合計100MiBを目安に制限します。';
+  const output=document.createElement('div');output.id='document-byte-audit-result';output.setAttribute('role','status');output.setAttribute('aria-live','polite');
+  output.textContent='未実行（バックアップの作成・復元試験とは別です）';
+  header.append(title,button);body.append(description,output);box.append(header,body);
+  const card=health.closest('.card');
+  if(!card)return;
+  card.after(box);
+  button.addEventListener('click',runDocumentByteAudit);
+}
+installDocumentByteAudit();
